@@ -13,12 +13,15 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.withContext
@@ -78,15 +81,25 @@ class TrainingWorker(val context: Context, val parameters: WorkerParameters) : C
         }
 
         TrainingWorkerStatus.isTraining.value = true
-        setForeground(createForegroundInfo("Training..."))
+        try {
+            setForeground(createForegroundInfo("Training..."))
 
-        val modelToTrain = parameters.inputData.getString("modelToTrain")
-        val trainingData = parameters.inputData.getString("trainingData")
+            val modelToTrain = parameters.inputData.getString("modelToTrain")
+            val trainingData = parameters.inputData.getString("trainingData")
 
-        TrainingWorkerStatus.state.emit(train(customModel = modelToTrain, customTrainingData = trainingData))
-        TrainingWorkerStatus.isTraining.value = false
-        println("TrainingWorker has ended")
-        return Result.success()
+            TrainingWorkerStatus.state.emit(train(customModel = modelToTrain, customTrainingData = trainingData))
+            println("TrainingWorker has ended")
+            return Result.success()
+        } catch(e: CancellationException) {
+            TrainingWorkerStatus.state.emit(TrainingStateWithModel(TrainingState.None, null))
+            throw e
+        } catch(e: Exception) {
+            e.printStackTrace()
+            TrainingWorkerStatus.state.emit(TrainingStateWithModel(TrainingState.FatalError, null))
+            return Result.failure()
+        } finally {
+            TrainingWorkerStatus.isTraining.value = false
+        }
     }
 
     private fun getTrainingData(locales: Set<String>): String {
@@ -214,17 +227,27 @@ class TrainingWorker(val context: Context, val parameters: WorkerParameters) : C
             return TrainingStateWithModel(TrainingState.ErrorInadequateData, modelFile.nameWithoutExtension)
         }
 
-        val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FUTOLatinIME::modelTrainer")
-        withContext(Dispatchers.Default) {
-            println("Starting to train")
-            wakeLock.acquire(120*60*1000L /*1 hour*/)
-            try {
-                trainer.train()
-            } finally {
-                wakeLock.release()
+        try {
+            val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FUTOLatinIME::modelTrainer")
+            withContext(Dispatchers.Default) {
+                println("Starting to train")
+                wakeLock.acquire(120*60*1000L /*1 hour*/)
+                try {
+                    trainer.train()
+                } finally {
+                    if(wakeLock.isHeld) {
+                        wakeLock.release()
+                    }
+                }
+                println("Finished training")
             }
-            println("Finished training")
+        } finally {
+            trainer.close()
+        }
+
+        if(!outputModel.isFile) {
+            return TrainingStateWithModel(TrainingState.FatalError, modelFile.nameWithoutExtension)
         }
 
         // In case there's no one to receive ClearTrainingLog, save an empty log
@@ -288,12 +311,43 @@ class TrainingWorker(val context: Context, val parameters: WorkerParameters) : C
     }
 }
 
-private val WORKER_TAG: String = "TRAINING_WORKER"
+internal const val LEGACY_TRAINING_WORKER_TAG: String = "TRAINING_WORKER"
+internal const val PERIODIC_TRAINING_WORK_NAME: String = "TRAINING_WORKER_PERIODIC"
+internal const val MANUAL_TRAINING_WORK_NAME: String = "TRAINING_WORKER_MANUAL"
+
+private fun cancelLegacyPeriodicTraining(workManager: WorkManager) {
+    val future = workManager.getWorkInfosByTag(LEGACY_TRAINING_WORKER_TAG)
+    future.addListener({
+        val infos = try {
+            future.get()
+        } catch (_: Exception) {
+            return@addListener
+        }
+        for (info in infos) {
+            if (info.periodicityInfo != null && !info.state.isFinished) {
+                workManager.cancelWorkById(info.id)
+            }
+        }
+    }, { command -> command.run() })
+}
+
+public fun cancelTrainingWorkerBackground(context: Context) {
+    if(!context.isDirectBootUnlocked) return
+
+    val workManager = WorkManager.getInstance(context)
+    workManager.cancelUniqueWork(PERIODIC_TRAINING_WORK_NAME)
+    cancelLegacyPeriodicTraining(workManager)
+}
+
 public fun scheduleTrainingWorkerBackground(context: Context) {
     if(!context.isDirectBootUnlocked) return
 
     val workManager = WorkManager.getInstance(context)
-    workManager.cancelAllWorkByTag(WORKER_TAG)
+
+    if(!context.getSetting(USE_TRANSFORMER_FINETUNING)) {
+        cancelTrainingWorkerBackground(context)
+        return
+    }
 
     val constraints = Constraints.Builder()
         .setRequiresBatteryNotLow(true)
@@ -301,17 +355,28 @@ public fun scheduleTrainingWorkerBackground(context: Context) {
         .setRequiresDeviceIdle(true)
         //.setRequiredNetworkType(NetworkType.UNMETERED) // If device is on a metered network, the user may be travelling
         .build()
-    
+
     val request = PeriodicWorkRequest.Builder(
         TrainingWorker::class.java,
         20L, TimeUnit.HOURS,
         // 12L, TimeUnit.HOURS
-    ).addTag(WORKER_TAG).setConstraints(constraints).build()
+    ).addTag(PERIODIC_TRAINING_WORK_NAME).setConstraints(constraints).build()
 
-    workManager.enqueue(request)
+    // KEEP/UPDATE the unique periodic job. Cancelling by the old shared tag also
+    // aborted a manual run, and REPLACE/CANCEL_AND_REENQUEUE resets the 20h timer
+    // every time the keyboard process starts.
+    workManager.enqueueUniquePeriodicWork(
+        PERIODIC_TRAINING_WORK_NAME,
+        ExistingPeriodicWorkPolicy.UPDATE,
+        request
+    )
+
+    cancelLegacyPeriodicTraining(workManager)
 }
 
 public fun scheduleTrainingWorkerImmediately(context: Context, model: ModelInfoLoader? = null, trainingData: String? = null) {
+    if(!context.isDirectBootUnlocked) return
+
     val workManager = WorkManager.getInstance(context)
 
     val data = Data.Builder()
@@ -326,9 +391,13 @@ public fun scheduleTrainingWorkerImmediately(context: Context, model: ModelInfoL
 
     val workRequest = OneTimeWorkRequestBuilder<TrainingWorker>()
         .setInitialDelay(0, TimeUnit.SECONDS) // Run immediately
-        .addTag(WORKER_TAG)
+        .addTag(MANUAL_TRAINING_WORK_NAME)
         .setInputData(data.build())
         .build()
 
-    workManager.enqueue(workRequest)
+    workManager.enqueueUniqueWork(
+        MANUAL_TRAINING_WORK_NAME,
+        ExistingWorkPolicy.KEEP,
+        workRequest
+    )
 }

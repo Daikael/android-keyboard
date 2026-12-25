@@ -145,6 +145,7 @@ namespace latinime {
         state->outputScale = outputScale;
 
         state->env = env;
+        state->callbackObject = nullptr;
 
         if(!state->Initialize()) {
             delete state;
@@ -157,6 +158,10 @@ namespace latinime {
     static void xlm_AdapterTrainer_close(JNIEnv *env, jclass clazz, jlong statePtr) {
         auto *state = reinterpret_cast<AdapterTrainerState *>(statePtr);
         if(state == nullptr) return;
+        if(state->callbackObject != nullptr) {
+            env->DeleteGlobalRef(state->callbackObject);
+            state->callbackObject = nullptr;
+        }
         delete state;
     }
 
@@ -165,9 +170,7 @@ namespace latinime {
         state->AddTrainingExample(jstring2string(env, exampleStr));
     }
 
-    // TODO: Callback for progress
-    static void xlm_AdapterTrainer_train(JNIEnv *env, jobject instance, jlong statePtr) {
-
+    static jboolean xlm_AdapterTrainer_train(JNIEnv *env, jobject instance, jlong statePtr) {
         jclass clazz = env->GetObjectClass(instance);
         ASSERT(clazz);
 
@@ -180,7 +183,10 @@ namespace latinime {
         state->env = env;
         state->lossMethodId = lossMethodId;
         state->progressMethodId = progressMethodId;
-        state->callbackObject = instance;
+        if(state->callbackObject != nullptr) {
+            env->DeleteGlobalRef(state->callbackObject);
+        }
+        state->callbackObject = env->NewGlobalRef(instance);
 
         std::chrono::system_clock::time_point start, end;
         start = std::chrono::system_clock::now();
@@ -188,7 +194,7 @@ namespace latinime {
         int result = state->Train();
         if(result != 0) {
             AKLOGE("train returned with non-zero code %d", result);
-            return;
+            return JNI_FALSE;
         }
 
         end = std::chrono::system_clock::now();
@@ -196,7 +202,8 @@ namespace latinime {
         // Increment count and add history
         state->UpdateHistoryAndCount(start, end);
 
-        // Apply LoRA
+        // Apply LoRA. use_mmap=false keeps a full copy of the weights in RAM, so
+        // the model must be freed on every path or later runs stall at 0%.
         llama_model_params model_params = llama_model_default_params();
         model_params.use_mmap = false;
 
@@ -204,7 +211,7 @@ namespace latinime {
 
         if(model == nullptr) {
             AKLOGE("failed to load model for exporting LoRA");
-            return;
+            return JNI_FALSE;
         }
 
         int err = llama_model_apply_lora_from_file(
@@ -216,7 +223,8 @@ namespace latinime {
         );
         if(err != 0) {
             AKLOGE("Failed to apply lora: %d", err);
-            return;
+            llama_free_model(model);
+            return JNI_FALSE;
         }
 
         int status = save_llama_model_file(
@@ -225,10 +233,13 @@ namespace latinime {
             model,
             state->metadata
         );
+        llama_free_model(model);
         if(status != 0) {
             AKLOGE("Failed to save model! %d", status);
-            return;
+            return JNI_FALSE;
         }
+
+        return JNI_TRUE;
     }
 
     static const JNINativeMethod sMethods[] = {
@@ -249,7 +260,7 @@ namespace latinime {
             },
             {
                     const_cast<char *>("train"),
-                    const_cast<char *>("(J)V"),
+                    const_cast<char *>("(J)Z"),
                     reinterpret_cast<void *>(xlm_AdapterTrainer_train)
             },
 
