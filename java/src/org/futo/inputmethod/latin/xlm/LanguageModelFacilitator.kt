@@ -447,6 +447,8 @@ public class LanguageModelFacilitator(
                 context.getSettingFlow(USE_TRANSFORMER_FINETUNING).collect {
                     if(!trainingEnabled && it) {
                         scheduleTrainingWorkerBackground(context)
+                    } else if(trainingEnabled && !it) {
+                        cancelTrainingWorkerBackground(context)
                     }
                     trainingEnabled = it
                 }
@@ -455,6 +457,8 @@ public class LanguageModelFacilitator(
 
         if(trainingEnabled) {
             scheduleTrainingWorkerBackground(context)
+        } else {
+            cancelTrainingWorkerBackground(context)
         }
     }
 
@@ -596,6 +600,11 @@ public class LanguageModelFacilitator(
         }
 
         historyLog.add(logToAdd)
+        if(historyLog.size > MAX_HISTORY_LOG_ENTRIES) {
+            val trimmed = trimHistoryLog(historyLog)
+            historyLog.clear()
+            historyLog.addAll(trimmed)
+        }
         //println("addToHistory: Adding $logToAdd")
     }
 

@@ -11,6 +11,8 @@ val TrainingContext = newSingleThreadContext("AdapterTrainingContext")
 
 class InadequateDataException() : Exception("Inadequate Training Data")
 
+class TrainingFailedException(message: String) : Exception(message)
+
 class AdapterTrainer(
     baseModelPath: String,
     checkpointCachePath: String,
@@ -23,7 +25,7 @@ class AdapterTrainer(
     private external fun openNative(baseModelPath: String, loraCachePath: String, outputModelPath: String, weight: Float): Long
     private external fun closeNative(handle: Long)
     private external fun addExample(handle: Long, example: String)
-    private external fun train(handle: Long) // Long-running function
+    private external fun train(handle: Long): Boolean // Long-running function
 
     private var handle: Long = 0L
     private fun isHandleValid() = handle != 0L
@@ -54,18 +56,23 @@ class AdapterTrainer(
 
         if(numAdded == 0) {
             closeNative(handle)
+            handle = 0L
             throw InadequateDataException()
         }
     }
 
     fun close() {
+        if(!isHandleValid()) return
         closeNative(handle)
         handle = 0
     }
 
     suspend fun train() = withContext(TrainingContext) {
         if(!isHandleValid()) throw IllegalStateException("Attempting to train with null handle")
-        train(handle)
+        val succeeded = train(handle)
+        if(!succeeded) {
+            throw TrainingFailedException("Native adapter training failed")
+        }
     }
 }
 
